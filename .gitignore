@@ -1,0 +1,22 @@
+# Local build toolchain (large, platform-specific)
+.tools/
+
+# Build outputs and local debug artifacts
+build/
+
+# Compiled binaries, local release archives and symbols
+dist/
+*.pdb
+
+# Local test/output databases
+*.db
+*.db-wal
+*.db-shm
+
+# Python and editor caches
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
