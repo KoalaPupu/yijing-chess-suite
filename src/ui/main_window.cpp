@@ -394,7 +394,7 @@ void MainWindow::drawRecordsTile(Graphics& g) const {
     Text(g, L"→", RectF(ax - 17.0f, arrowCy - 18.0f, 34.0f, 36.0f), 17.0f, hover ? C(24, 37, 30) : C(238, 207, 145), 0, 1, 1, L"Segoe UI Symbol");
 
     Text(g, L"对局记录", RectF(drawRc.X + 24.0f, titleY, drawRc.Width - 48.0f, 40.0f), 28.0f, C(248, 242, 230), 1, 0, 0);
-    Text(g, L"回看每一局的胜负与完整着法", RectF(drawRc.X + 24.0f, tagY, drawRc.Width - 48.0f, tagH), 12.0f, C(246, 238, 222, 150), 0, 0, 0, L"Microsoft YaHei UI", true, true);
+    Text(g, L"复盘 · 断点续下 · 从任意步开局", RectF(drawRc.X + 24.0f, tagY, drawRc.Width - 48.0f, tagH), 12.0f, C(246, 238, 222, 150), 0, 0, 0, L"Microsoft YaHei UI", true, true);
 
     Pen divider(C(246, 238, 222, 45), 1.0f);
     g.DrawLine(&divider, drawRc.X + 24.0f, lineY, drawRc.GetRight() - 24.0f, lineY);

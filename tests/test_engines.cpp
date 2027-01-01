@@ -175,6 +175,164 @@ static Move mk(int from, int to, int promo = 0) {
     Move m; m.from = from; m.to = to; m.promo = promo; return m;
 }
 
+static const char* asciiGameName(GameType t) {
+    switch (t) {
+    case GameType::Go: return "go";
+    case GameType::Gomoku: return "gomoku";
+    case GameType::Xiangqi: return "xiangqi";
+    case GameType::Chess: return "chess";
+    case GameType::Junqi: return "junqi";
+    }
+    return "game";
+}
+
+static std::vector<ArchiveMove> archiveMovesOf(const GameEngine& e) {
+    std::vector<ArchiveMove> out;
+    for (const HistoryEntry& h : e.history()) out.push_back(ArchiveMove{h.human, h.move});
+    return out;
+}
+
+static std::vector<int> boardOf(const GameEngine& e) {
+    std::vector<int> out((size_t)(e.rows() * e.cols()));
+    for (int i = 0; i < e.rows() * e.cols(); ++i) out[(size_t)i] = e.pieceAt(i);
+    return out;
+}
+
+static std::vector<std::wstring> junqiCellsOf(const JunqiEngine& j) {
+    std::vector<std::wstring> out;
+    out.reserve(JunqiEngine::CELLS);
+    for (int i = 0; i < JunqiEngine::CELLS; ++i) {
+        auto c = j.cellAt(i);
+        out.push_back(std::to_wstring((int)c.owner) + L"/" + std::to_wstring((int)c.type) + L"/" + (c.revealed ? L"1" : L"0"));
+    }
+    return out;
+}
+
+static bool simpleHumanMove(GameEngine& e, GameType type, Move& out) {
+    if (type == GameType::Go) {
+        auto* go = static_cast<GoEngine*>(&e);
+        auto p = go->placements();
+        if (p.empty()) return false;
+        const int center = 9 * 19 + 9;
+        int cell = (std::find(p.begin(), p.end(), center) != p.end()) ? center : p.front();
+        out = Move{cell, cell, 0, false};
+        return true;
+    }
+    if (type == GameType::Gomoku) {
+        auto* gm = static_cast<GomokuEngine*>(&e);
+        auto p = gm->placements();
+        if (p.empty()) return false;
+        const int center = 7 * 15 + 7;
+        int cell = (std::find(p.begin(), p.end(), center) != p.end()) ? center : p.front();
+        out = Move{cell, cell, 0, false};
+        return true;
+    }
+    for (int i = 0; i < e.rows() * e.cols(); ++i) {
+        if (!e.canSelect(i)) continue;
+        auto t = e.targets(i);
+        if (!t.empty()) {
+            out = Move{i, t.front(), 0, false};
+            return true;
+        }
+    }
+    return false;
+}
+
+static void testArchiveReplay() {
+    const auto& order = gameTypeOrder();
+    for (GameType type : order) {
+        auto e = createEngine(type);
+        CHECK(e != nullptr, "Archive test engine exists");
+        if (!e) continue;
+        e->setDifficulty(AiDifficulty::Easy);
+        e->newGame();
+        std::wstring initialState;
+        if (e->inSetup()) {
+            CHECK(e->setupStart(), "Archive test Junqi setup starts");
+            initialState = e->archiveInitialState();
+        } else {
+            initialState = e->archiveInitialState();
+        }
+        if (type == GameType::Junqi) {
+            CHECK(initialState.rfind(L"JQ1:", 0) == 0 && initialState.size() > 100, "Junqi initial setup is serialized");
+        }
+
+        struct Snap {
+            std::vector<int> pieces;
+            std::vector<std::wstring> cells;
+            bool over = false;
+            bool humanTurn = false;
+            GameResult result = GameResult::Ongoing;
+        };
+        auto snapshot = [&](const GameEngine& eng) {
+            Snap s;
+            s.pieces = boardOf(eng);
+            if (type == GameType::Junqi) s.cells = junqiCellsOf(static_cast<const JunqiEngine&>(eng));
+            s.over = eng.isOver();
+            s.humanTurn = eng.humanTurn();
+            s.result = eng.result();
+            return s;
+        };
+        std::vector<Snap> snaps;
+        snaps.push_back(snapshot(*e));
+        for (int round = 0; round < 3 && !e->isOver(); ++round) {
+            if (!e->humanTurn()) break;
+            Move hm;
+            if (!simpleHumanMove(*e, type, hm)) break;
+            CHECK(e->playHuman(hm), "Archive test human move accepted");
+            snaps.push_back(snapshot(*e));
+            if (e->isOver()) break;
+            Move ai = e->chooseAI();
+            if (ai.from < 0 && !ai.pass) break;
+            CHECK(e->playAI(ai), "Archive test AI move accepted");
+            snaps.push_back(snapshot(*e));
+        }
+
+        std::vector<ArchiveMove> moves = archiveMovesOf(*e);
+        CHECK(!moves.empty(), "Archive test produced moves");
+        CHECK(snaps.size() == moves.size() + 1, "Archive test captured every position");
+        for (int k = 0; k <= (int)moves.size(); ++k) {
+            std::wstring err;
+            auto r = buildEngineFromArchive(type, AiDifficulty::Easy, initialState, moves, k, &err);
+            char msg[200];
+            std::snprintf(msg, sizeof(msg), "%s: reconstruct ply %d", asciiGameName(type), k);
+            CHECK(r != nullptr && err.empty(), msg);
+            if (!r) continue;
+            bool same = r->history().size() == (size_t)k &&
+                        r->humanTurn() == snaps[(size_t)k].humanTurn &&
+                        r->isOver() == snaps[(size_t)k].over &&
+                        boardOf(*r) == snaps[(size_t)k].pieces;
+            if (type == GameType::Junqi) same = same && junqiCellsOf(static_cast<const JunqiEngine&>(*r)) == snaps[(size_t)k].cells;
+            if (snaps[(size_t)k].over) same = same && r->result() == snaps[(size_t)k].result;
+            std::snprintf(msg, sizeof(msg), "%s: position and state at ply %d", asciiGameName(type), k);
+            CHECK(same, msg);
+        }
+
+        std::wstring err;
+        auto bad = buildEngineFromArchive(type, AiDifficulty::Easy, initialState, moves, (int)moves.size() + 1, &err);
+        CHECK(!bad && !err.empty(), "Archive reconstruction rejects an out-of-range ply");
+        auto bad2 = buildEngineFromArchive(type, AiDifficulty::Easy, moves.empty() ? L"not-an-initial-state" : L"not-an-initial-state", moves, 0, &err);
+        CHECK(!bad2, "Archive reconstruction rejects an invalid initial state code");
+    }
+
+    // Go pass moves are archived as pass flags and must be replayable.
+    GoEngine passGame;
+    Move pass;
+    pass.pass = true;
+    CHECK(passGame.playHuman(pass), "Go archive setup human pass");
+    CHECK(passGame.playAI(pass), "Go archive setup AI pass");
+    std::vector<ArchiveMove> passes = archiveMovesOf(passGame);
+    std::wstring err;
+    auto restored = buildEngineFromArchive(GameType::Go, AiDifficulty::Easy, L"", passes, 2, &err);
+    CHECK(restored && restored->isOver() && restored->result() == passGame.result() && restored->reason() == passGame.reason(),
+          "Go archive replays both passes and the scored result");
+
+    // Junqi with a missing initial setup must be rejected instead of silently using a new random layout.
+    std::vector<ArchiveMove> none;
+    auto missing = buildEngineFromArchive(GameType::Junqi, AiDifficulty::Easy, L"", none, 0, &err);
+    CHECK(!missing, "Junqi archive without its initial setup is rejected");
+}
+
 static void testGo() {
     GoEngine g;
     CHECK(g.rows() == 19 && g.cols() == 19, "Go board is 19x19 (international standard)");
@@ -734,6 +892,27 @@ static void testDatabase() {
     CHECK(st2.total == 1 && st2.unfinished == 1, "Database counts unfinished games");
     db.close();
 
+    // v1.2 archive fields, raw moves, source metadata and reopen-for-resume.
+    Database db2;
+    CHECK(db2.open(":memory:", &err), "Archive database opens in memory");
+    long long aid = db2.createGame(L"go", L"围棋", L"你 · 黑棋", L"电脑 · 白棋", L"hard",
+                                   L"2027-01-01 10:00:00", 2, L"JQ1:test", 7, 3);
+    CHECK(aid > 0, "Database creates a v1.2 archive game");
+    GameRecord rec;
+    CHECK(db2.gameById(aid, &rec), "Database reads a game by id");
+    CHECK(rec.archiveVersion == 2 && rec.initialState == L"JQ1:test" && rec.sourceGameId == 7 && rec.sourcePly == 3,
+          "Database stores replay initial state and branch metadata");
+    CHECK(db2.addMove(aid, 1, true, L"", L"", L"停一手", -1, -1, 0, true), "Database adds a pass with raw fields");
+    CHECK(db2.addMove(aid, 2, false, L"180", L"180", L"K10", 180, 180, 0, false), "Database adds a raw move");
+    auto am = db2.moves(aid);
+    CHECK(am.size() == 2 && am[0].pass && am[0].fromCell == -1 && am[1].fromCell == 180 && am[1].toCell == 180,
+          "Database reads raw move fields");
+    CHECK(db2.finishGame(aid, L"abandoned", L"对局中止", L"", L"2027-01-01 10:01:00", 60, 2), "Archive game can be marked unfinished");
+    CHECK(db2.reopenGame(aid), "Database reopens an unfinished game");
+    CHECK(db2.gameById(aid, &rec) && rec.result == L"ongoing" && rec.reason.empty() && rec.winner.empty() && rec.finishedAt.empty(),
+          "Reopened game is ongoing again");
+    db2.close();
+
     // Upgrade path: an archive created by v1.0 has no difficulty column.
     const char* oldPath = "build/test_old_schema.db";
     remove(oldPath);
@@ -754,10 +933,53 @@ static void testDatabase() {
     CHECK(oldDb.open(oldPath, &err), "Database opens an archive created by the previous version");
     auto oldGames = oldDb.listGames();
     CHECK(oldGames.size() == 1 && oldGames[0].difficulty == L"normal", "Migrated archive records default to normal difficulty");
+    CHECK(oldGames[0].archiveVersion == 2, "Legacy non-Junqi games are upgraded to the replayable archive version");
     oldDb.close();
     remove(oldPath);
     remove("build/test_old_schema.db-wal");
     remove("build/test_old_schema.db-shm");
+
+    // Upgrade path for v1.1 moves: raw coordinates are backfilled for regular games.
+    // Junqi is left at archive version 1 because the hidden initial setup was never saved.
+    const char* oldMovePath = "build/test_old_moves.db";
+    remove(oldMovePath);
+    remove("build/test_old_moves.db-wal");
+    remove("build/test_old_moves.db-shm");
+    sqlite3* rawMoves = nullptr;
+    if (sqlite3_open(oldMovePath, &rawMoves) == SQLITE_OK) {
+        const char* schema = "CREATE TABLE games (id INTEGER PRIMARY KEY AUTOINCREMENT, game_type TEXT NOT NULL, game_name TEXT NOT NULL, "
+                             "human_label TEXT NOT NULL DEFAULT '', ai_label TEXT NOT NULL DEFAULT '', difficulty TEXT NOT NULL DEFAULT 'normal', "
+                             "result TEXT NOT NULL DEFAULT 'ongoing', reason TEXT NOT NULL DEFAULT '', winner TEXT NOT NULL DEFAULT '', "
+                             "started_at TEXT NOT NULL DEFAULT '', finished_at TEXT NOT NULL DEFAULT '', duration_sec INTEGER NOT NULL DEFAULT 0, "
+                             "move_count INTEGER NOT NULL DEFAULT 0);"
+                             "CREATE TABLE moves (game_id INTEGER NOT NULL, ply INTEGER NOT NULL, side TEXT NOT NULL, move_no INTEGER NOT NULL, "
+                             "from_sq TEXT NOT NULL DEFAULT '', to_sq TEXT NOT NULL DEFAULT '', notation TEXT NOT NULL DEFAULT '', "
+                             "PRIMARY KEY (game_id, ply));"
+                             "INSERT INTO games(game_type,game_name,human_label,ai_label,difficulty,result,started_at,move_count) "
+                             "VALUES('xiangqi','中国象棋','你 · 红棋','电脑 · 黑棋','normal','ongoing','2027-01-01 09:00:00',2);"
+                             "INSERT INTO games(game_type,game_name,human_label,ai_label,difficulty,result,started_at,move_count) "
+                             "VALUES('junqi','军棋','你 · 红方','电脑 · 蓝方','normal','ongoing','2027-01-01 09:00:00',1);"
+                             "INSERT INTO moves(game_id,ply,side,move_no,from_sq,to_sq,notation) VALUES(1,1,'H',1,'54','45','兵 a4-a5');"
+                             "INSERT INTO moves(game_id,ply,side,move_no,from_sq,to_sq,notation) VALUES(1,2,'A',1,'4','13','卒 e10-e6');"
+                             "INSERT INTO moves(game_id,ply,side,move_no,from_sq,to_sq,notation) VALUES(2,1,'H',1,'30','25','排长 a7-a6');";
+        sqlite3_exec(rawMoves, schema, nullptr, nullptr, nullptr);
+        sqlite3_close(rawMoves);
+    }
+    Database oldMoveDb;
+    CHECK(oldMoveDb.open(oldMovePath, &err), "Database opens a v1.1 archive with moves");
+    GameRecord migrated;
+    CHECK(oldMoveDb.gameById(1, &migrated), "Legacy Xiangqi game can be loaded by id");
+    CHECK(migrated.archiveVersion == 2, "Legacy Xiangqi game is upgraded for replay");
+    auto migratedMoves = oldMoveDb.moves(1);
+    CHECK(migratedMoves.size() == 2 && migratedMoves[0].fromCell == 54 && migratedMoves[0].toCell == 45 &&
+          migratedMoves[1].fromCell == 4 && migratedMoves[1].toCell == 13, "Legacy moves get raw coordinates");
+    GameRecord migratedJunqi;
+    CHECK(oldMoveDb.gameById(2, &migratedJunqi) && migratedJunqi.archiveVersion == 1,
+          "Legacy Junqi remains unsupported because its hidden setup is unrecoverable");
+    oldMoveDb.close();
+    remove(oldMovePath);
+    remove("build/test_old_moves.db-wal");
+    remove("build/test_old_moves.db-shm");
 }
 
 int main() {
@@ -772,6 +994,7 @@ int main() {
     testJunqi();
     testJunqiHiddenNotation();
     testDifficulty();
+    testArchiveReplay();
     testDatabase();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

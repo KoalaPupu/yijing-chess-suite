@@ -26,8 +26,15 @@ struct HistoryEntry {
     std::wstring archiveNotation; // written to the archive when non-empty (full information)
 };
 
+// A move as stored in the archive, used to rebuild a position for replay / resume.
+struct ArchiveMove {
+    bool human = true;
+    Move move;
+};
+
 const wchar_t* gameTypeName(GameType t);   // 围棋 / 中国象棋 / 国际象棋 / 军棋 / 五子棋
 const wchar_t* gameTypeKey(GameType t);    // go / xiangqi / chess / junqi / gomoku
+bool gameTypeFromKey(const std::wstring& key, GameType& out);
 const wchar_t* gameTypeTagline(GameType t);
 const wchar_t* difficultyName(AiDifficulty d); // 简单 / 普通 / 困难
 std::wstring difficultyKey(AiDifficulty d); // easy / normal / hard
@@ -107,6 +114,11 @@ public:
     virtual bool setupRandomize() { return false; }
     virtual bool setupStart() { return false; }
 
+    // Archive/replay support. Initial states are empty for games with a fixed opening
+    // position and engine-specific text for games with a pre-game setup (Junqi).
+    virtual std::wstring archiveInitialState() const { return L""; }
+    virtual bool restoreArchiveInitial(const std::wstring& code) { return code.empty(); }
+
     // Defensive fallback used by the UI only if an engine fails to produce a legal AI move.
     void forceResult(GameResult r, const std::wstring& why);
 
@@ -120,3 +132,10 @@ protected:
 };
 
 std::unique_ptr<GameEngine> createEngine(GameType type);
+
+// Build a fresh engine and replay the first `count` archived moves. On failure the
+// returned pointer is null and `error` (if supplied) explains why.
+std::unique_ptr<GameEngine> buildEngineFromArchive(GameType type, AiDifficulty difficulty,
+                                                   const std::wstring& initialState,
+                                                   const std::vector<ArchiveMove>& moves, int count,
+                                                   std::wstring* error = nullptr);

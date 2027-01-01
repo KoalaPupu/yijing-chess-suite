@@ -40,6 +40,8 @@ public:
     bool setupSwap(int a, int b) override;
     bool setupRandomize() override;
     bool setupStart() override;
+    std::wstring archiveInitialState() const override;
+    bool restoreArchiveInitial(const std::wstring& code) override;
     std::wstring statusLine() const override;
     std::wstring humanLabel() const override { return L"你 · 红方"; }
     std::wstring aiLabel() const override { return L"电脑 · 蓝方"; }

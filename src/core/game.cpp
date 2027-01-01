@@ -121,3 +121,47 @@ std::unique_ptr<GameEngine> createEngine(GameType type) {
     }
     return nullptr;
 }
+
+bool gameTypeFromKey(const std::wstring& key, GameType& out) {
+    if (key == L"go") { out = GameType::Go; return true; }
+    if (key == L"gomoku") { out = GameType::Gomoku; return true; }
+    if (key == L"xiangqi") { out = GameType::Xiangqi; return true; }
+    if (key == L"chess") { out = GameType::Chess; return true; }
+    if (key == L"junqi") { out = GameType::Junqi; return true; }
+    return false;
+}
+
+std::unique_ptr<GameEngine> buildEngineFromArchive(GameType type, AiDifficulty difficulty,
+                                                   const std::wstring& initialState,
+                                                   const std::vector<ArchiveMove>& moves, int count,
+                                                   std::wstring* error) {
+    if (error) error->clear();
+    if (count < 0 || count > (int)moves.size()) {
+        if (error) *error = L"棋谱步数超出范围";
+        return nullptr;
+    }
+    auto engine = createEngine(type);
+    if (!engine) {
+        if (error) *error = L"未知的棋种";
+        return nullptr;
+    }
+    engine->setDifficulty(difficulty);
+    engine->newGame();
+    if (!engine->restoreArchiveInitial(initialState)) {
+        if (error) *error = L"该棋谱缺少可用的初始局面";
+        return nullptr;
+    }
+    if (engine->inSetup()) {
+        if (error) *error = L"该棋谱缺少初始布阵";
+        return nullptr;
+    }
+    for (int i = 0; i < count; ++i) {
+        const ArchiveMove& am = moves[(size_t)i];
+        bool ok = am.human ? engine->playHuman(am.move) : engine->playAI(am.move);
+        if (!ok) {
+            if (error) *error = L"棋谱第 " + std::to_wstring(i + 1) + L" 手无法还原";
+            return nullptr;
+        }
+    }
+    return engine;
+}

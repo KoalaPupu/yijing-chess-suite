@@ -276,6 +276,78 @@ bool JunqiEngine::setupStart() {
     return true;
 }
 
+std::wstring JunqiEngine::archiveInitialState() const {
+    static const wchar_t* hex = L"0123456789AB";
+    std::wstring code = L"JQ1:";
+    code.reserve(4 + CELLS * 2);
+    for (const Cell& c : board_) {
+        if (c.owner < 0) {
+            code += L"--";
+        } else {
+            code += (c.owner == 0 ? L'H' : L'A');
+            if (c.type >= 0 && c.type < 12) code += hex[c.type];
+            else code += L'?';
+        }
+    }
+    return code;
+}
+
+bool JunqiEngine::restoreArchiveInitial(const std::wstring& code) {
+    if (code.rfind(L"JQ1:", 0) != 0) return false;
+    if (code.size() != (size_t)(4 + CELLS * 2)) return false;
+    std::array<Cell, CELLS> parsed{};
+    int counts[2][12] = {};
+    int totals[2] = {};
+    for (int i = 0; i < CELLS; ++i) {
+        wchar_t a = code[(size_t)(4 + i * 2)];
+        wchar_t b = code[(size_t)(5 + i * 2)];
+        if (a == L'-' && b == L'-') {
+            parsed[(size_t)i] = Cell{};
+            continue;
+        }
+        int owner = a == L'H' ? 0 : (a == L'A' ? 1 : -1);
+        if (owner < 0) return false;
+        int type = -1;
+        if (b >= L'0' && b <= L'9') type = (int)(b - L'0');
+        else if (b == L'A') type = 10;
+        else if (b == L'B') type = 11;
+        if (type < 0 || type > 11) return false;
+        parsed[(size_t)i] = Cell{(int8_t)owner, (int8_t)type, false};
+        ++counts[owner][type];
+        ++totals[owner];
+        int r = i / 5;
+        if (isCampNode(i)) return false;
+        if (owner == 0) {
+            if (r < 6) return false;
+            if (type == FLAG && !isHQNode(i)) return false;
+            if (type == MINE && !(r == 10 || r == 11)) return false;
+            if (type == BOMB && r == 6) return false;
+        } else {
+            if (r > 5) return false;
+            if (type == FLAG && !isHQNode(i)) return false;
+            if (type == MINE && !(r == 0 || r == 1)) return false;
+            if (type == BOMB && r == 5) return false;
+        }
+    }
+    for (int owner = 0; owner < 2; ++owner) {
+        if (totals[owner] != 25) return false;
+        for (int t = 0; t < 12; ++t) if (counts[owner][t] != kInitialCount[t]) return false;
+    }
+    board_ = parsed;
+    setup_ = false;
+    setupMessage_.clear();
+    turn_ = 0;
+    noBattlePlies_ = 0;
+    for (int& v : humanKnown_) v = 0;
+    lastEvent_.clear();
+    snaps_.clear();
+    history_.clear();
+    over_ = false;
+    result_ = GameResult::Ongoing;
+    reason_.clear();
+    return true;
+}
+
 int JunqiEngine::humanRemaining() const {
     int n = 0;
     for (const Cell& c : board_) if (c.owner == 0) ++n;

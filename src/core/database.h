@@ -19,6 +19,12 @@ struct GameRecord {
     std::wstring finishedAt;
     int moveCount = 0;
     int durationSec = 0;
+    // v1.2 archive fields. archiveVersion 2 records carry raw moves and can be
+    // replayed or resumed; version 1 records are the legacy text-only format.
+    int archiveVersion = 1;
+    std::wstring initialState;
+    long long sourceGameId = 0;
+    int sourcePly = 0;
 };
 
 struct MoveRecord {
@@ -27,6 +33,10 @@ struct MoveRecord {
     std::wstring fromSq;
     std::wstring toSq;
     std::wstring notation;
+    int fromCell = -1;
+    int toCell = -1;
+    int promo = 0;
+    bool pass = false;
 };
 
 struct Stats {
@@ -49,16 +59,22 @@ public:
 
     long long createGame(const std::wstring& typeKey, const std::wstring& gameName,
                          const std::wstring& humanLabel, const std::wstring& aiLabel,
-                         const std::wstring& difficulty, const std::wstring& startedAt);
+                         const std::wstring& difficulty, const std::wstring& startedAt,
+                         int archiveVersion = 1, const std::wstring& initialState = L"",
+                         long long sourceGameId = 0, int sourcePly = 0);
     bool addMove(long long gameId, int ply, bool human, const std::wstring& fromSq,
-                 const std::wstring& toSq, const std::wstring& notation);
+                 const std::wstring& toSq, const std::wstring& notation,
+                 int fromCell = -1, int toCell = -1, int promo = 0, bool pass = false);
     bool finishGame(long long gameId, const std::wstring& result, const std::wstring& reason,
                     const std::wstring& winner, const std::wstring& finishedAt,
                     int durationSec, int moveCount);
     bool truncateMoves(long long gameId, int remaining);
     bool deleteGame(long long gameId);
+    // Turn an unfinished record back into a live "ongoing" game (断点续下).
+    bool reopenGame(long long gameId);
 
     std::vector<GameRecord> listGames(const std::wstring& typeFilter = L"", int limit = 500) const;
+    bool gameById(long long gameId, GameRecord* out) const;
     std::vector<MoveRecord> moves(long long gameId) const;
     Stats stats(const std::wstring& typeFilter = L"") const;
 
@@ -69,4 +85,5 @@ private:
     bool exec(const char* sql);
     bool initSchema();
     bool ensureDifficultyColumn();
+    bool ensureArchiveColumns();
 };

@@ -1,5 +1,6 @@
 #include "records_window.h"
 #include "app.h"
+#include "game_window.h"
 #include "theme.h"
 #include "../resource.h"
 #include "../util.h"
@@ -36,6 +37,10 @@ ATOM RecordsWindow::registerClass(HINSTANCE inst) {
 RecordsWindow::RecordsWindow(HINSTANCE inst, HWND parent, Database* db) : inst_(inst), parent_(parent), db_(db) {}
 
 RecordsWindow::~RecordsWindow() {
+    if (viewer_) {
+        viewer_->closeNow();
+        viewer_.reset();
+    }
     if (hwnd_ && IsWindow(hwnd_)) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
@@ -62,6 +67,10 @@ bool RecordsWindow::create() {
 }
 
 void RecordsWindow::closeNow() {
+    if (viewer_) {
+        viewer_->closeNow();
+        viewer_.reset();
+    }
     if (!hwnd_ || !IsWindow(hwnd_)) return;
     HWND h = hwnd_;
     DestroyWindow(h);
@@ -99,6 +108,7 @@ void RecordsWindow::reload() {
     }
     listScroll_ = 0;
     detailScroll_ = 0;
+    hoverAction_ = -1;
     bool found = false;
     for (const auto& g : games_) if (g.id == selectedId_) { found = true; break; }
     if (!found) selectedId_ = games_.empty() ? 0 : games_.front().id;
@@ -107,6 +117,7 @@ void RecordsWindow::reload() {
 
 void RecordsWindow::selectGame(long long id, bool resetDetail) {
     selectedId_ = id;
+    hoverAction_ = -1;
     detailScroll_ = 0;
     if (id && db_ && db_->available()) moves_ = db_->moves(id);
     else moves_.clear();
@@ -152,7 +163,9 @@ void RecordsWindow::layout(float w, float h) {
     listRect_ = RectF(margin, top, leftW, h - top - bottom);
     detailRect_ = RectF(margin + leftW + gap, top, contentW - leftW - gap, h - top - bottom);
     listRowsRect_ = RectF(listRect_.X + 16.0f, listRect_.Y + 96.0f, listRect_.Width - 32.0f, listRect_.Height - 96.0f - 16.0f);
-    detailMovesRect_ = RectF(detailRect_.X + 22.0f, detailRect_.Y + 168.0f, detailRect_.Width - 44.0f, detailRect_.Height - 168.0f - 18.0f);
+    replayRect_ = RectF(detailRect_.X + 22.0f, detailRect_.Y + 150.0f, 96.0f, 34.0f);
+    resumeRect_ = RectF(replayRect_.GetRight() + 10.0f, replayRect_.Y, 96.0f, 34.0f);
+    detailMovesRect_ = RectF(detailRect_.X + 22.0f, detailRect_.Y + 220.0f, detailRect_.Width - 44.0f, detailRect_.Height - 220.0f - 18.0f);
 }
 
 const RecordsWindow::FilterPill* RecordsWindow::pillAt(float x, float y) const {
@@ -166,6 +179,34 @@ int RecordsWindow::rowAt(float x, float y) const {
     int idx = listScroll_ + row;
     if (row < 0 || idx < 0 || idx >= (int)games_.size()) return -1;
     return idx;
+}
+
+const GameRecord* RecordsWindow::selectedRecord() const {
+    for (const auto& g : games_) if (g.id == selectedId_) return &g;
+    return nullptr;
+}
+
+bool RecordsWindow::canReplaySelected() const {
+    const GameRecord* g = selectedRecord();
+    return g && g->archiveVersion >= 2;
+}
+
+bool RecordsWindow::canResumeSelected() const {
+    const GameRecord* g = selectedRecord();
+    if (!g || g->archiveVersion < 2) return false;
+    return g->result == L"ongoing" || g->result == L"abandoned";
+}
+
+void RecordsWindow::openRecordViewer(long long id, bool resume) {
+    if (viewer_ || id <= 0) return;
+    auto gw = std::make_unique<GameWindow>(inst_, hwnd_, db_, id, resume);
+    if (!gw->create()) {
+        std::wstring msg = gw->loadError();
+        if (msg.empty()) msg = L"无法打开棋盘窗口。";
+        MessageBoxW(hwnd_, msg.c_str(), resume ? L"断点续下" : L"棋盘复盘", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    viewer_ = std::move(gw);
 }
 
 void RecordsWindow::paint(HDC hdc) {
@@ -200,7 +241,8 @@ void RecordsWindow::drawHeader(Graphics& g) const {
     FillRoundGradient(g, backRect_, 20.0f, hb ? C(34, 67, 55) : C(26, 53, 43), hb ? C(18, 41, 33) : C(15, 35, 29), 90.0f);
     Text(g, L"← 返回大厅", backRect_, 13.0f, hb ? kGoldLight : kCream, 0, 1, 1);
     Text(g, L"对局记录", RectF(172.0f, 12.0f, 500.0f, 38.0f), 26.0f, kInk, 1, 0, 0);
-    Text(g, L"每一局对弈的胜负与全部着法，都保存在本地 SQLite 棋谱库中。", RectF(174.0f, 49.0f, width_ - 200.0f, 20.0f), 11.5f, kMuted, 0, 0, 0);
+    Text(g, L"每一局对弈的胜负与全部着法，都保存在本地 SQLite 棋谱库中；棋盘复盘可逐步查看，未完成对局可断点续下。",
+         RectF(174.0f, 49.0f, width_ - 200.0f, 20.0f), 11.5f, kMuted, 0, 0, 0, L"Microsoft YaHei UI", false, true);
     for (const auto& p : filters_) {
         bool active = (p.index == filter_);
         bool hover = (p.index == hoverFilter_);
@@ -304,7 +346,9 @@ void RecordsWindow::drawDetail(Graphics& g) const {
     }
     float x = panel.X + 22.0f, w = panel.Width - 44.0f;
     float y = panel.Y + 18.0f;
-    Text(g, L"#" + std::to_wstring(gr->id) + L" · " + gr->gameName, RectF(x, y, w - 90.0f, 32.0f), 21.0f, kInk, 1, 0, 0);
+    std::wstring heading = L"#" + std::to_wstring(gr->id) + L" · " + gr->gameName;
+    if (gr->sourceGameId > 0) heading += L"  ·  续弈自 #" + std::to_wstring(gr->sourceGameId);
+    Text(g, heading, RectF(x, y, w - 90.0f, 32.0f), 21.0f, kInk, 1, 0, 0, L"Microsoft YaHei UI", false, true);
     Color rc = resultColor(gr->result);
     RectF pill(x + w - 78.0f, y + 2.0f, 78.0f, 28.0f);
     FillRound(g, pill, 14.0f, WithAlpha(rc, 24));
@@ -322,8 +366,37 @@ void RecordsWindow::drawDetail(Graphics& g) const {
     Text(g, resultLine, RectF(x, y + 82.0f, w, 36.0f), 12.0f, gr->result == L"ai_win" ? C(148, 70, 52) : kInkSoft, 0, 0, 0, L"Microsoft YaHei UI", true, true);
     Pen divider(C(226, 216, 199), 1.0f);
     g.DrawLine(&divider, x, y + 124.0f, x + w, y + 124.0f);
-    Text(g, L"着 法 过 程", RectF(x, y + 132.0f, 150.0f, 22.0f), 12.5f, kInkSoft, 1, 0, 0);
-    Text(g, L"共 " + std::to_wstring(moves_.size()) + L" 手", RectF(x, y + 132.0f, w, 22.0f), 10.5f, kFaint, 0, 2, 0);
+
+    const bool replayEnabled = gr->archiveVersion >= 2;
+    const bool resumeEnabled = replayEnabled && (gr->result == L"ongoing" || gr->result == L"abandoned");
+    auto drawAction = [&](const RectF& r, const wchar_t* label, bool primary, bool enabled, bool hover) {
+        if (!enabled) {
+            FillRound(g, r, 17.0f, C(232, 224, 211, 150));
+            Text(g, label, r, 12.5f, kFaint, 1, 1, 1);
+            return;
+        }
+        if (primary) {
+            ShadowRound(g, r, 17.0f, 2.0f, 20);
+            FillRoundGradient(g, r, 17.0f, hover ? C(248, 223, 171) : C(230, 193, 121),
+                              hover ? C(229, 185, 105) : C(205, 156, 74), 90.0f);
+            Text(g, label, r, 12.5f, C(29, 38, 32), 1, 1, 1);
+        } else {
+            FillRound(g, r, 17.0f, hover ? C(252, 246, 233) : C(255, 253, 249, 200));
+            StrokeRound(g, r, 17.0f, hover ? kGold : C(213, 198, 173), hover ? 1.5f : 1.0f);
+            Text(g, label, r, 12.5f, hover ? C(144, 100, 37) : kInkSoft, 1, 1, 1);
+        }
+    };
+    drawAction(replayRect_, L"棋盘复盘", false, replayEnabled, hoverAction_ == 0);
+    drawAction(resumeRect_, L"继续对局", true, resumeEnabled, hoverAction_ == 1);
+    std::wstring hint;
+    if (!replayEnabled) hint = L"旧版记录：仅支持文字回看";
+    else if (resumeEnabled) hint = L"可断点续下，或从任意一步开始新棋局";
+    else hint = L"可逐步复盘，或从某一步开始新棋局";
+    Text(g, hint, RectF(resumeRect_.GetRight() + 12.0f, replayRect_.Y, panel.GetRight() - resumeRect_.GetRight() - 34.0f, replayRect_.Height),
+         11.0f, resumeEnabled ? kMuted : kFaint, 0, 0, 1, L"Microsoft YaHei UI", false, true);
+
+    Text(g, L"着 法 过 程", RectF(x, y + 176.0f, 150.0f, 22.0f), 12.5f, kInkSoft, 1, 0, 0);
+    Text(g, L"共 " + std::to_wstring(moves_.size()) + L" 手", RectF(x, y + 176.0f, w, 22.0f), 10.5f, kFaint, 0, 2, 0);
 
     RectF area = detailMovesRect_;
     if (moves_.empty()) {
@@ -373,6 +446,15 @@ void RecordsWindow::drawDetail(Graphics& g) const {
 }
 
 LRESULT RecordsWindow::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == kMsgChildClosed) {
+        viewer_.reset();
+        hoverAction_ = -1;
+        hoverRow_ = -1;
+        reload();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        SetForegroundWindow(hwnd_);
+        return 0;
+    }
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
@@ -410,8 +492,11 @@ LRESULT RecordsWindow::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (const FilterPill* p = pillAt(x, y)) nf = p->index;
         int nb = InRect(backRect_, x, y) ? 1 : -1;
         int nr = rowAt(x, y);
-        if (nf != hoverFilter_ || nb != hoverBack_ || nr != hoverRow_) {
-            hoverFilter_ = nf; hoverBack_ = nb; hoverRow_ = nr;
+        int na = -1;
+        if (InRect(replayRect_, x, y) && canReplaySelected()) na = 0;
+        else if (InRect(resumeRect_, x, y) && canResumeSelected()) na = 1;
+        if (nf != hoverFilter_ || nb != hoverBack_ || nr != hoverRow_ || na != hoverAction_) {
+            hoverFilter_ = nf; hoverBack_ = nb; hoverRow_ = nr; hoverAction_ = na;
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
@@ -419,8 +504,8 @@ LRESULT RecordsWindow::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (hoverFilter_ != -1 || hoverBack_ != -1 || hoverRow_ != -1) {
-            hoverFilter_ = -1; hoverBack_ = -1; hoverRow_ = -1;
+        if (hoverFilter_ != -1 || hoverBack_ != -1 || hoverRow_ != -1 || hoverAction_ != -1) {
+            hoverFilter_ = -1; hoverBack_ = -1; hoverRow_ = -1; hoverAction_ = -1;
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return 0;
@@ -431,7 +516,9 @@ LRESULT RecordsWindow::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             ScreenToClient(hwnd_, &p);
             float s = dpi_ / 96.0f;
             float x = p.x / s, y = p.y / s;
-            if (InRect(backRect_, x, y) || pillAt(x, y) || rowAt(x, y) >= 0) {
+            bool action = (InRect(replayRect_, x, y) && canReplaySelected()) ||
+                          (InRect(resumeRect_, x, y) && canResumeSelected());
+            if (InRect(backRect_, x, y) || pillAt(x, y) || rowAt(x, y) >= 0 || action) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
@@ -448,6 +535,14 @@ LRESULT RecordsWindow::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 reload();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
+            return 0;
+        }
+        if (InRect(replayRect_, x, y)) {
+            if (canReplaySelected()) openRecordViewer(selectedId_, false);
+            return 0;
+        }
+        if (InRect(resumeRect_, x, y)) {
+            if (canResumeSelected()) openRecordViewer(selectedId_, true);
             return 0;
         }
         int row = rowAt(x, y);
@@ -498,10 +593,16 @@ LRESULT RecordsWindow::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == VK_PRIOR) detailScroll_ = std::clamp(detailScroll_ - visible, 0, maxScroll);
             else detailScroll_ = std::clamp(detailScroll_ + visible, 0, maxScroll);
             InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (wParam == VK_RETURN) {
+            if (canReplaySelected()) openRecordViewer(selectedId_, false);
         }
         return 0;
     }
     case WM_CLOSE:
+        if (viewer_) {
+            viewer_->closeNow();
+            viewer_.reset();
+        }
         DestroyWindow(hwnd_);
         return 0;
     case WM_DESTROY:

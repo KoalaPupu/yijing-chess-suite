@@ -11,15 +11,21 @@
 class GameWindow {
 public:
     GameWindow(HINSTANCE inst, HWND parent, Database* db, GameType type, AiDifficulty difficulty);
+    GameWindow(HINSTANCE inst, HWND parent, Database* db, long long archiveId, bool resume);
     ~GameWindow();
 
     static ATOM registerClass(HINSTANCE inst);
     bool create();
     HWND hwnd() const { return hwnd_; }
     void closeNow();
+    const std::wstring& loadError() const { return archiveError_; }
 
 private:
-    enum ButtonId { BtnBack = 1, BtnNew, BtnUndo, BtnResign, BtnPass, BtnStart, BtnShuffle };
+    enum class Mode { Live, Replay };
+    enum ButtonId {
+        BtnBack = 1, BtnNew, BtnUndo, BtnResign, BtnPass, BtnStart, BtnShuffle,
+        BtnFirstStep, BtnPrevStep, BtnNextStep, BtnLastStep, BtnBranch, BtnContinue
+    };
 
     struct Button {
         int id = 0;
@@ -36,11 +42,23 @@ private:
     AiDifficulty difficulty_ = AiDifficulty::Normal;
     std::unique_ptr<GameEngine> engine_;
 
+    Mode mode_ = Mode::Live;
+    bool archiveWindow_ = false;
+    bool resumeWindow_ = false;
+    bool fromRecords_ = false;
+    long long archiveId_ = 0;
     long long gameId_ = 0;
     int recordedMoves_ = 0;
+    int basePly_ = 0;
+    int carriedDurationSec_ = 0;
     bool thinking_ = false;
     bool resultSaved_ = false;
     ULONGLONG startTick_ = 0;
+
+    GameRecord archiveRecord_;
+    std::vector<MoveRecord> archiveMoves_;
+    int replayStep_ = 0;
+    std::wstring archiveError_;
 
     int selected_ = -1;
     std::vector<int> targets_;
@@ -61,6 +79,8 @@ private:
     Gdiplus::RectF passRect_;
     Gdiplus::RectF startRect_;
     Gdiplus::RectF shuffleRect_;
+    Gdiplus::RectF firstRect_, prevRect_, nextRect_, lastRect_;
+    Gdiplus::RectF branchRect_, continueRect_;
     float gridX_ = 0.0f, gridY_ = 0.0f;
     float cellW_ = 0.0f, cellH_ = 0.0f;
     float gridW_ = 0.0f, gridH_ = 0.0f;
@@ -68,9 +88,17 @@ private:
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT handle(UINT msg, WPARAM wParam, LPARAM lParam);
 
+    bool replayMode() const { return mode_ == Mode::Replay; }
     void startNewGame();
     void createGameRecord();
     bool setupMode() const { return engine_ && engine_->inSetup(); }
+    bool loadArchiveEngine(int step);
+    void setReplayStep(int step);
+    bool beginLiveResume();
+    bool branchAtCurrentStep();
+    bool continueOriginal();
+    void updateWindowTitle();
+    std::wstring windowTitle() const;
     void handleSetupClick(int cell);
     void layout(float w, float h);
     void paint(HDC hdc);

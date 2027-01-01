@@ -34,6 +34,36 @@ std::wstring resultWinner(GameResult r) {
     return L"";
 }
 
+bool IsUnfinishedResult(const std::wstring& r) {
+    return r == L"ongoing" || r == L"abandoned";
+}
+
+std::wstring ArchiveResultLabel(const std::wstring& r) {
+    if (r == L"human_win") return L"你胜";
+    if (r == L"ai_win") return L"电脑胜";
+    if (r == L"draw") return L"和棋";
+    if (r == L"abandoned") return L"未完成";
+    if (r == L"ongoing") return L"进行中";
+    return L"未知";
+}
+
+std::vector<ArchiveMove> ToArchiveMoves(const std::vector<MoveRecord>& source, int count) {
+    std::vector<ArchiveMove> out;
+    int n = std::min<int>(count, (int)source.size());
+    if (n < 0) n = 0;
+    out.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const MoveRecord& mr = source[(size_t)i];
+        Move m;
+        m.from = mr.fromCell;
+        m.to = mr.toCell;
+        m.promo = mr.promo;
+        m.pass = mr.pass;
+        out.push_back(ArchiveMove{mr.human, m});
+    }
+    return out;
+}
+
 void DrawGoStone(Graphics& g, float cx, float cy, float radius, bool black) {
     SolidBrush shadow(Color(44, 20, 16, 10));
     g.FillEllipse(&shadow, cx - radius + radius * 0.06f, cy - radius + radius * 0.10f, radius * 2.0f, radius * 2.0f);
@@ -144,6 +174,40 @@ GameWindow::GameWindow(HINSTANCE inst, HWND parent, Database* db, GameType type,
     if (engine_) engine_->setDifficulty(difficulty_);
 }
 
+GameWindow::GameWindow(HINSTANCE inst, HWND parent, Database* db, long long archiveId, bool resume)
+    : inst_(inst), parent_(parent), db_(db), type_(GameType::Go), archiveWindow_(true),
+      resumeWindow_(resume), fromRecords_(true), archiveId_(archiveId) {
+    mode_ = resume ? Mode::Live : Mode::Replay;
+    if (!db_ || !db_->available()) {
+        archiveError_ = L"棋谱库暂时不可用。";
+        return;
+    }
+    if (!db_->gameById(archiveId, &archiveRecord_)) {
+        archiveError_ = L"找不到这局棋谱。";
+        return;
+    }
+    if (!gameTypeFromKey(archiveRecord_.typeKey, type_)) {
+        archiveError_ = L"无法识别这局棋谱的棋种。";
+        return;
+    }
+    difficulty_ = difficultyFromKey(archiveRecord_.difficulty);
+    archiveMoves_ = db_->moves(archiveId);
+    if (archiveRecord_.archiveVersion < 2) {
+        archiveError_ = L"该记录由旧版本写入，缺少棋盘还原数据；只能查看文字着法。";
+        return;
+    }
+    if (resume && !IsUnfinishedResult(archiveRecord_.result)) {
+        archiveError_ = L"这局对弈已经结束，不能断点续下。";
+        return;
+    }
+    if (!loadArchiveEngine((int)archiveMoves_.size())) return;
+    if (resume && engine_->isOver()) {
+        archiveError_ = L"该局面已经终局，无法续下。";
+        engine_.reset();
+        return;
+    }
+}
+
 GameWindow::~GameWindow() {
     if (hwnd_ && IsWindow(hwnd_)) {
         KillTimer(hwnd_, kAiTimerId);
@@ -160,12 +224,23 @@ bool GameWindow::create() {
     RECT rc{0, 0, ScaleDpi(1168, dpi), ScaleDpi(836, dpi)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     RECT pos = CenterRectOn(parent_, rc.right - rc.left, rc.bottom - rc.top);
-    std::wstring title = std::wstring(L"弈境 · ") + gameTypeName(type_);
+    std::wstring title = windowTitle();
     hwnd_ = CreateWindowExW(0, kGameWindowClass, title.c_str(), style, pos.left, pos.top,
                             pos.right - pos.left, pos.bottom - pos.top, parent_, nullptr, inst_, this);
     if (!hwnd_) return false;
     dpi_ = DpiOf(hwnd_);
-    startNewGame();
+    if (archiveWindow_) {
+        if (resumeWindow_) {
+            if (!beginLiveResume()) {
+                DestroyWindow(hwnd_);
+                hwnd_ = nullptr;
+                return false;
+            }
+        }
+    } else {
+        startNewGame();
+    }
+    SetWindowTextW(hwnd_, windowTitle().c_str());
     ShowWindow(hwnd_, SW_SHOW);
     UpdateWindow(hwnd_);
     if (parent_) EnableWindow(parent_, FALSE);
@@ -199,16 +274,23 @@ void GameWindow::clearSelection() {
 void GameWindow::createGameRecord() {
     if (!engine_ || engine_->inSetup() || !db_ || !db_->available()) return;
     gameId_ = db_->createGame(gameTypeKey(type_), gameTypeName(type_), engine_->humanLabel(), engine_->aiLabel(),
-                              difficultyKey(difficulty_), util::nowLocalString());
+                              difficultyKey(difficulty_), util::nowLocalString(), 2, engine_->archiveInitialState());
     recordedMoves_ = 0;
+    carriedDurationSec_ = 0;
     resultSaved_ = false;
     startTick_ = GetTickCount64();
 }
 
 void GameWindow::startNewGame() {
+    if (hwnd_ && IsWindow(hwnd_)) KillTimer(hwnd_, kAiTimerId);
     if (!engine_) engine_ = createEngine(type_);
     engine_->setDifficulty(difficulty_);
     engine_->newGame();
+    mode_ = Mode::Live;
+    archiveWindow_ = false;
+    resumeWindow_ = false;
+    basePly_ = 0;
+    carriedDurationSec_ = 0;
     thinking_ = false;
     resultSaved_ = false;
     recordedMoves_ = 0;
@@ -219,6 +301,144 @@ void GameWindow::startNewGame() {
     startTick_ = GetTickCount64();
     gameId_ = 0;
     if (!engine_->inSetup()) createGameRecord();
+    updateWindowTitle();
+}
+
+std::wstring GameWindow::windowTitle() const {
+    if (mode_ == Mode::Replay) {
+        return std::wstring(L"弈境 · ") + gameTypeName(type_) + L" · 棋谱复盘 #" + std::to_wstring(archiveId_);
+    }
+    if (resumeWindow_) {
+        return std::wstring(L"弈境 · ") + gameTypeName(type_) + L" · 断点续下 #" + std::to_wstring(archiveId_);
+    }
+    return std::wstring(L"弈境 · ") + gameTypeName(type_);
+}
+
+void GameWindow::updateWindowTitle() {
+    if (hwnd_ && IsWindow(hwnd_)) SetWindowTextW(hwnd_, windowTitle().c_str());
+}
+
+bool GameWindow::loadArchiveEngine(int step) {
+    if (step < 0 || step > (int)archiveMoves_.size()) return false;
+    std::vector<ArchiveMove> moves = ToArchiveMoves(archiveMoves_, (int)archiveMoves_.size());
+    std::wstring err;
+    auto e = buildEngineFromArchive(type_, difficulty_, archiveRecord_.initialState, moves, step, &err);
+    if (!e) {
+        archiveError_ = err.empty() ? L"无法还原棋谱局面" : err;
+        return false;
+    }
+    engine_ = std::move(e);
+    replayStep_ = step;
+    thinking_ = false;
+    clearSelection();
+    historyScroll_ = 0;
+    hoverCell_ = -1;
+    return true;
+}
+
+void GameWindow::setReplayStep(int step) {
+    if (mode_ != Mode::Replay) return;
+    int maxStep = (int)archiveMoves_.size();
+    int next = std::clamp(step, 0, maxStep);
+    if (engine_ && next == replayStep_) return;
+    if (!loadArchiveEngine(next)) {
+        MessageBoxW(hwnd_, archiveError_.c_str(), L"棋谱复盘", MB_OK | MB_ICONWARNING);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool GameWindow::beginLiveResume() {
+    if (!archiveWindow_ || !engine_ || !db_ || !db_->available()) {
+        archiveError_ = L"棋谱库暂时不可用，无法恢复这局对弈。";
+        return false;
+    }
+    if (!db_->reopenGame(archiveId_)) {
+        archiveError_ = L"无法在棋谱库中恢复这局对弈。";
+        return false;
+    }
+    mode_ = Mode::Live;
+    resumeWindow_ = true;
+    gameId_ = archiveId_;
+    recordedMoves_ = (int)engine_->history().size();
+    basePly_ = recordedMoves_;
+    carriedDurationSec_ = archiveRecord_.durationSec;
+    startTick_ = GetTickCount64();
+    resultSaved_ = false;
+    thinking_ = false;
+    clearSelection();
+    historyScroll_ = 0;
+    if (hwnd_ && IsWindow(hwnd_)) {
+        KillTimer(hwnd_, kAiTimerId);
+        if (!engine_->isOver() && !engine_->humanTurn()) {
+            thinking_ = true;
+            SetTimer(hwnd_, kAiTimerId, 300, nullptr);
+        }
+        updateWindowTitle();
+    }
+    return true;
+}
+
+bool GameWindow::continueOriginal() {
+    if (mode_ != Mode::Replay || !engine_ || !IsUnfinishedResult(archiveRecord_.result)) return false;
+    if (replayStep_ != (int)archiveMoves_.size() || engine_->isOver()) return false;
+    if (!beginLiveResume()) return false;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
+}
+
+bool GameWindow::branchAtCurrentStep() {
+    if (mode_ != Mode::Replay || !engine_ || engine_->isOver()) return false;
+    if (!db_ || !db_->available()) {
+        archiveError_ = L"棋谱库暂时不可用，无法创建新棋局。";
+        return false;
+    }
+    int prefix = replayStep_;
+    if (prefix < 0 || prefix > (int)archiveMoves_.size()) return false;
+    long long newId = db_->createGame(gameTypeKey(type_), gameTypeName(type_), engine_->humanLabel(), engine_->aiLabel(),
+                                      difficultyKey(difficulty_), util::nowLocalString(), 2,
+                                      archiveRecord_.initialState, archiveId_, prefix);
+    if (newId <= 0) {
+        archiveError_ = L"无法创建新棋局记录。";
+        return false;
+    }
+    for (int i = 0; i < prefix; ++i) {
+        const MoveRecord& mr = archiveMoves_[(size_t)i];
+        std::wstring fromSq, toSq;
+        if (!mr.pass) {
+            fromSq = std::to_wstring(mr.fromCell);
+            toSq = std::to_wstring(mr.toCell);
+        }
+        if (!db_->addMove(newId, i + 1, mr.human, fromSq, toSq, mr.notation,
+                          mr.fromCell, mr.toCell, mr.promo, mr.pass)) {
+            db_->deleteGame(newId);
+            archiveError_ = L"无法把前序着法写入新棋局。";
+            return false;
+        }
+    }
+    gameId_ = newId;
+    recordedMoves_ = prefix;
+    basePly_ = prefix;
+    carriedDurationSec_ = 0;
+    startTick_ = GetTickCount64();
+    resultSaved_ = false;
+    thinking_ = false;
+    mode_ = Mode::Live;
+    resumeWindow_ = false;
+    archiveWindow_ = false;
+    clearSelection();
+    historyScroll_ = 0;
+    if (hwnd_ && IsWindow(hwnd_)) {
+        KillTimer(hwnd_, kAiTimerId);
+        if (!engine_->isOver() && !engine_->humanTurn()) {
+            thinking_ = true;
+            SetTimer(hwnd_, kAiTimerId, 300, nullptr);
+        }
+        updateWindowTitle();
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
 }
 
 void GameWindow::syncMovesToDb() {
@@ -231,15 +451,16 @@ void GameWindow::syncMovesToDb() {
             from = std::to_wstring(h.move.from);
             to = std::to_wstring(h.move.to);
         }
-        db_->addMove(gameId_, i + 1, h.human, from, to, h.archiveNotation.empty() ? h.notation : h.archiveNotation);
+        db_->addMove(gameId_, i + 1, h.human, from, to, h.archiveNotation.empty() ? h.notation : h.archiveNotation,
+                     h.move.from, h.move.to, h.move.promo, h.move.pass);
     }
     if ((int)hist.size() > recordedMoves_) recordedMoves_ = (int)hist.size();
 }
 
 void GameWindow::finalizeGame() {
     if (resultSaved_ || !engine_ || !engine_->isOver()) return;
-    if (db_ && db_->available() && gameId_ > 0) {
-        int duration = (int)((GetTickCount64() - startTick_) / 1000ULL);
+    if (mode_ != Mode::Replay && db_ && db_->available() && gameId_ > 0) {
+        int duration = carriedDurationSec_ + (int)((GetTickCount64() - startTick_) / 1000ULL);
         db_->finishGame(gameId_, resultKey(engine_->result()), engine_->reason(), resultWinner(engine_->result()),
                         util::nowLocalString(), duration, recordedMoves_);
     }
@@ -248,11 +469,15 @@ void GameWindow::finalizeGame() {
 
 void GameWindow::abandonCurrent() {
     if (!engine_ || resultSaved_ || engine_->isOver()) return;
+    if (mode_ == Mode::Replay) {
+        resultSaved_ = true;
+        return;
+    }
     if (db_ && db_->available() && gameId_ > 0) {
         if (recordedMoves_ == 0) {
             db_->deleteGame(gameId_);
         } else {
-            int duration = (int)((GetTickCount64() - startTick_) / 1000ULL);
+            int duration = carriedDurationSec_ + (int)((GetTickCount64() - startTick_) / 1000ULL);
             db_->finishGame(gameId_, L"abandoned", L"对局中止", L"", util::nowLocalString(), duration, recordedMoves_);
         }
     }
@@ -270,7 +495,9 @@ void GameWindow::closeNow() {
 }
 
 void GameWindow::undoMove() {
-    if (!engine_ || thinking_ || engine_->isOver() || engine_->inSetup() || !engine_->undo()) return;
+    if (replayMode() || !engine_ || thinking_ || engine_->isOver() || engine_->inSetup()) return;
+    if ((int)engine_->history().size() < basePly_ + 2) return;
+    if (!engine_->undo()) return;
     KillTimer(hwnd_, kAiTimerId);
     thinking_ = false;
     clearSelection();
@@ -305,7 +532,7 @@ int GameWindow::choosePromotion() {
 }
 
 void GameWindow::handleHumanMove(int from, int to) {
-    if (!engine_ || thinking_ || engine_->isOver() || engine_->inSetup() || !engine_->humanTurn()) return;
+    if (replayMode() || !engine_ || thinking_ || engine_->isOver() || engine_->inSetup() || !engine_->humanTurn()) return;
     Move m;
     m.from = from;
     m.to = to;
@@ -335,7 +562,7 @@ void GameWindow::handleHumanMove(int from, int to) {
 
 void GameWindow::onAiTimer() {
     KillTimer(hwnd_, kAiTimerId);
-    if (!engine_ || !thinking_) return;
+    if (replayMode() || !engine_ || !thinking_) return;
     thinking_ = false;
     if (engine_->isOver()) {
         finalizeGame();
@@ -361,7 +588,7 @@ void GameWindow::onButton(int id) {
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         break;
     case BtnNew:
-        if (thinking_ || setupMode()) return;
+        if (replayMode() || thinking_ || setupMode()) return;
         abandonCurrent();
         startNewGame();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -370,11 +597,33 @@ void GameWindow::onButton(int id) {
         undoMove();
         break;
     case BtnResign:
-        if (!engine_ || thinking_ || engine_->isOver() || engine_->inSetup()) return;
+        if (replayMode() || !engine_ || thinking_ || engine_->isOver() || engine_->inSetup()) return;
         engine_->resign();
         clearSelection();
         finalizeGame();
         InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    case BtnFirstStep:
+        setReplayStep(0);
+        break;
+    case BtnPrevStep:
+        setReplayStep(replayStep_ - 1);
+        break;
+    case BtnNextStep:
+        setReplayStep(replayStep_ + 1);
+        break;
+    case BtnLastStep:
+        setReplayStep((int)archiveMoves_.size());
+        break;
+    case BtnBranch:
+        if (!branchAtCurrentStep()) {
+            if (!archiveError_.empty()) MessageBoxW(hwnd_, archiveError_.c_str(), L"从当前步开始对弈", MB_OK | MB_ICONWARNING);
+        }
+        break;
+    case BtnContinue:
+        if (!continueOriginal()) {
+            if (!archiveError_.empty()) MessageBoxW(hwnd_, archiveError_.c_str(), L"断点续下", MB_OK | MB_ICONWARNING);
+        }
         break;
     case BtnStart:
         if (!engine_ || !setupMode()) return;
@@ -444,7 +693,7 @@ void GameWindow::handleSetupClick(int cell) {
 }
 
 void GameWindow::onBoardClick(float x, float y) {
-    if (!engine_ || engine_->isOver() || thinking_) return;
+    if (replayMode() || !engine_ || engine_->isOver() || thinking_) return;
     int cell = hitCell(x, y);
     if (engine_->inSetup()) {
         handleSetupClick(cell);
@@ -577,23 +826,54 @@ void GameWindow::layout(float w, float h) {
     // Sidebar geometry and buttons.
     buttons_.clear();
     const float sidePad = 22.0f;
-    buttons_.push_back(Button{BtnBack, L"← 返回大厅", RectF(pad, 20.0f, 128.0f, 40.0f), true});
+    buttons_.push_back(Button{BtnBack, fromRecords_ ? L"← 返回记录" : L"← 返回大厅", RectF(pad, 20.0f, 128.0f, 40.0f), true});
     float totalW = 100.0f + 84.0f + 84.0f + 20.0f;
     float x0 = w - pad - totalW;
     bool busy = thinking_ || !engine_;
     bool ended = engine_ && engine_->isOver();
     bool setup = setupMode();
-    buttons_.push_back(Button{BtnNew, L"新对局", RectF(x0, 20.0f, 100.0f, 40.0f), !busy && !setup});
-    buttons_.push_back(Button{BtnUndo, L"悔棋", RectF(x0 + 110.0f, 20.0f, 84.0f, 40.0f), engine_ && !busy && !ended && !setup && engine_->canUndo()});
-    buttons_.push_back(Button{BtnResign, L"认输", RectF(x0 + 204.0f, 20.0f, 84.0f, 40.0f), engine_ && !busy && !ended && !setup});
-
     passRect_ = RectF();
     startRect_ = RectF();
     shuffleRect_ = RectF();
+    firstRect_ = prevRect_ = nextRect_ = lastRect_ = branchRect_ = continueRect_ = RectF();
     float xSide = sideRect_.X + sidePad;
     float wSide = sideRect_.Width - 2.0f * sidePad;
     int infoCount = engine_ ? (int)engine_->infoLines().size() : 0;
     float afterInfo = sideRect_.Y + 270.0f + infoCount * 20.0f + 8.0f;
+
+    if (replayMode()) {
+        const float gap = 6.0f;
+        const float navW = (wSide - 3.0f * gap) / 4.0f;
+        firstRect_ = RectF(xSide, afterInfo, navW, 36.0f);
+        prevRect_ = RectF(xSide + navW + gap, afterInfo, navW, 36.0f);
+        nextRect_ = RectF(xSide + 2.0f * (navW + gap), afterInfo, navW, 36.0f);
+        lastRect_ = RectF(xSide + 3.0f * (navW + gap), afterInfo, navW, 36.0f);
+        int maxStep = (int)archiveMoves_.size();
+        buttons_.push_back(Button{BtnFirstStep, L"开局", firstRect_, replayStep_ > 0});
+        buttons_.push_back(Button{BtnPrevStep, L"上一步", prevRect_, replayStep_ > 0});
+        buttons_.push_back(Button{BtnNextStep, L"下一步", nextRect_, replayStep_ < maxStep});
+        buttons_.push_back(Button{BtnLastStep, L"终局", lastRect_, replayStep_ < maxStep});
+        float y = firstRect_.GetBottom() + 10.0f;
+        branchRect_ = RectF(xSide, y, wSide, 44.0f);
+        bool canBranch = engine_ && !engine_->isOver();
+        buttons_.push_back(Button{BtnBranch, L"从当前步开始对弈", branchRect_, canBranch});
+        y = branchRect_.GetBottom() + 10.0f;
+        if (IsUnfinishedResult(archiveRecord_.result)) {
+            bool canContinue = engine_ && !engine_->isOver() && replayStep_ >= maxStep;
+            continueRect_ = RectF(xSide, y, wSide, 38.0f);
+            buttons_.push_back(Button{BtnContinue, L"继续原对局", continueRect_, canContinue});
+            y = continueRect_.GetBottom() + 10.0f;
+        }
+        float histTop = y + 26.0f;
+        float histBottom = sideRect_.GetBottom() - 30.0f;
+        historyRect_ = RectF(xSide, histTop, wSide, std::max(24.0f, histBottom - histTop));
+        return;
+    }
+
+    buttons_.push_back(Button{BtnNew, L"新对局", RectF(x0, 20.0f, 100.0f, 40.0f), !busy && !setup});
+    buttons_.push_back(Button{BtnUndo, L"悔棋", RectF(x0 + 110.0f, 20.0f, 84.0f, 40.0f), engine_ && !busy && !ended && !setup && engine_->canUndo() && (int)engine_->history().size() >= basePly_ + 2});
+    buttons_.push_back(Button{BtnResign, L"认输", RectF(x0 + 204.0f, 20.0f, 84.0f, 40.0f), engine_ && !busy && !ended && !setup});
+
     if (setup) {
         startRect_ = RectF(xSide, afterInfo, wSide, 44.0f);
         shuffleRect_ = RectF(xSide, startRect_.GetBottom() + 10.0f, wSide, 38.0f);
@@ -636,7 +916,7 @@ void GameWindow::paint(HDC hdc) {
     GradientRect(g, RectF(0, 0, width_, height_), C(250, 247, 240), C(236, 227, 212), 70.0f);
 
     drawBoard(g);
-    if (engine_ && engine_->isOver()) drawResultOverlay(g);
+    if (engine_ && engine_->isOver() && !replayMode()) drawResultOverlay(g);
     drawSidebar(g);
     drawHeader(g);
 
@@ -654,7 +934,7 @@ void GameWindow::drawButton(Graphics& g, const Button& b) const {
         Text(g, b.label, r, 13.0f, hover ? kGoldLight : kCream, 0, 1, 1);
         return;
     }
-    if (b.id == BtnNew || b.id == BtnStart) {
+    if (b.id == BtnNew || b.id == BtnStart || b.id == BtnBranch) {
         if (b.enabled) {
             ShadowRound(g, r, 20.0f, 3.0f, 24);
             FillRoundGradient(g, r, 20.0f, hover ? C(248, 223, 171) : C(230, 193, 121), hover ? C(229, 185, 105) : C(205, 156, 74), 90.0f);
@@ -691,7 +971,13 @@ void GameWindow::drawHeader(Graphics& g) const {
     g.DrawLine(&divider, 26.0f, 79.0f, width_ - 26.0f, 79.0f);
     Text(g, gameTypeName(type_), RectF(172.0f, 12.0f, width_ - 520.0f, 38.0f), 26.0f, kInk, 1, 0, 0);
     std::wstring subtitle = std::wstring(gameTypeTagline(type_)) + L" · AI " + difficultyName(difficulty_);
-    if (setupMode()) subtitle += L" · 布阵中";
+    if (replayMode()) {
+        subtitle = L"棋谱复盘 · 第 " + std::to_wstring(replayStep_) + L" / " +
+                   std::to_wstring(archiveMoves_.size()) + L" 手 · AI " + difficultyName(difficulty_);
+    } else {
+        if (resumeWindow_) subtitle += L" · 断点续下";
+        if (setupMode()) subtitle += L" · 布阵中";
+    }
     Text(g, subtitle, RectF(174.0f, 49.0f, width_ - 520.0f, 20.0f), 11.5f, kMuted, 0, 0, 0, L"Microsoft YaHei UI", false, true);
     for (const auto& b : buttons_) drawButton(g, b);
 }
@@ -754,8 +1040,17 @@ void GameWindow::drawSidebar(Graphics& g) const {
         FillRound(g, sr, 16.0f, C(247, 238, 219));
         StrokeRound(g, sr, 16.0f, C(229, 212, 176), 1.0f);
     }
-    Text(g, engine_->statusLine(), RectF(sr.X + 14.0f, sr.Y + 8.0f, sr.Width - 28.0f, sr.Height - 16.0f), 14.0f,
-         ended ? kInk : kInkSoft, ended ? 1 : 0, 1, 1, L"Microsoft YaHei UI", true, true);
+    if (replayMode()) {
+        std::wstring stepLine = L"第 " + std::to_wstring(replayStep_) + L" / " + std::to_wstring(archiveMoves_.size()) + L" 手";
+        Text(g, stepLine, RectF(sr.X + 14.0f, sr.Y + 9.0f, sr.Width - 28.0f, 28.0f), 17.0f,
+             kInk, 1, 0, 0, L"Microsoft YaHei UI", true, false);
+        std::wstring src = L"原对局：" + ArchiveResultLabel(archiveRecord_.result);
+        if (engine_->isOver()) src += L" · 当前局面已终局";
+        Text(g, src, RectF(sr.X + 14.0f, sr.Y + 40.0f, sr.Width - 28.0f, 22.0f), 11.5f, kMuted, 0, 0, 1);
+    } else {
+        Text(g, engine_->statusLine(), RectF(sr.X + 14.0f, sr.Y + 8.0f, sr.Width - 28.0f, sr.Height - 16.0f), 14.0f,
+             ended ? kInk : kInkSoft, ended ? 1 : 0, 1, 1, L"Microsoft YaHei UI", true, true);
+    }
 
     // info lines
     auto info = engine_->infoLines();
@@ -774,8 +1069,11 @@ void GameWindow::drawSidebar(Graphics& g) const {
     float histHeaderY = historyRect_.Y - 26.0f;
     Pen divider(C(226, 216, 199), 1.0f);
     g.DrawLine(&divider, x, histHeaderY - 5.0f, x + w, histHeaderY - 5.0f);
+    std::wstring histHeader = replayMode()
+        ? L"当前 " + std::to_wstring(replayStep_) + L" / " + std::to_wstring(archiveMoves_.size()) + L" 手"
+        : L"共 " + std::to_wstring(engine_->history().size()) + L" 手";
     Text(g, L"棋 谱", RectF(x, histHeaderY, 100.0f, 20.0f), 12.5f, kInkSoft, 1, 0, 0);
-    Text(g, L"共 " + std::to_wstring(engine_->history().size()) + L" 手", RectF(x, histHeaderY, w, 20.0f), 10.5f, kFaint, 0, 2, 0);
+    Text(g, histHeader, RectF(x, histHeaderY, w, 20.0f), 10.5f, kFaint, 0, 2, 0);
 
     const auto& hist = engine_->history();
     const float lineH = 21.0f;
@@ -786,7 +1084,8 @@ void GameWindow::drawSidebar(Graphics& g) const {
     GraphicsState state = g.Save();
     g.SetClip(historyRect_);
     if (count == 0) {
-        Text(g, L"还没有落子。\n点击棋盘上的棋子开始对局。", RectF(x, historyRect_.Y + 4.0f, w, 54.0f), 12.0f, kFaint, 0, 0, 0, L"Microsoft YaHei UI", true);
+        Text(g, replayMode() ? L"这是开局前的局面。\n选择步数后可在该局面开始新对局。" : L"还没有落子。\n点击棋盘上的棋子开始对局。",
+             RectF(x, historyRect_.Y + 4.0f, w, 54.0f), 12.0f, kFaint, 0, 0, 0, L"Microsoft YaHei UI", true);
     } else {
         int end = count - scroll;
         int start = std::max(0, end - visible);
@@ -803,7 +1102,8 @@ void GameWindow::drawSidebar(Graphics& g) const {
     }
     g.Restore(state);
 
-    Text(g, L"每一步都会自动写入本地棋谱", RectF(x, s.GetBottom() - 25.0f, w, 16.0f), 10.0f, kFaint, 0, 1, 0);
+    Text(g, replayMode() ? L"选择步数后，可在此局面开始新对局" : L"每一步都会自动写入本地棋谱",
+         RectF(x, s.GetBottom() - 25.0f, w, 16.0f), 10.0f, kFaint, 0, 1, 0);
 }
 
 void GameWindow::drawSetupGuide(Graphics& g, const RectF& area) const {
@@ -922,7 +1222,7 @@ void GameWindow::drawGoBoard(Graphics& g) const {
     }
 
     // ghost stone under the cursor (Go places directly on any legal empty intersection)
-    if (!go->isOver() && go->humanTurn() && hoverCell_ >= 0 && go->pieceAt(hoverCell_) == 0) {
+    if (!replayMode() && !go->isOver() && go->humanTurn() && hoverCell_ >= 0 && go->pieceAt(hoverCell_) == 0) {
         std::vector<int> places = go->placements();
         float x, y; center(hoverCell_, x, y);
         if (std::find(places.begin(), places.end(), hoverCell_) != places.end()) {
@@ -1022,7 +1322,7 @@ void GameWindow::drawGomokuBoard(Graphics& g) const {
     }
 
     // ghost stone under the cursor
-    if (!gm->isOver() && gm->humanTurn() && hoverCell_ >= 0 && gm->pieceAt(hoverCell_) == 0) {
+    if (!replayMode() && !gm->isOver() && gm->humanTurn() && hoverCell_ >= 0 && gm->pieceAt(hoverCell_) == 0) {
         float x, y; center(hoverCell_, x, y);
         SolidBrush ghost(C(12, 14, 13, 82));
         g.FillEllipse(&ghost, x - radius, y - radius, radius * 2.0f, radius * 2.0f);
@@ -1446,7 +1746,7 @@ LRESULT GameWindow::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                     const auto* jq = static_cast<const JunqiEngine*>(engine_.get());
                     if (jq->cellAt(cell).owner == 0 && !JunqiEngine::isCampNode(cell)) hand = true;
                 }
-            } else if (!hand && !thinking_ && !engine_->isOver() && engine_->humanTurn()) {
+            } else if (!hand && !replayMode() && !thinking_ && !engine_->isOver() && engine_->humanTurn()) {
                 int cell = hitCell(x, y);
                 if (type_ == GameType::Go) {
                     if (cell >= 0) {
@@ -1503,6 +1803,14 @@ LRESULT GameWindow::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_KEYDOWN: {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (replayMode()) {
+            if (wParam == VK_LEFT) setReplayStep(replayStep_ - 1);
+            else if (wParam == VK_RIGHT) setReplayStep(replayStep_ + 1);
+            else if (wParam == VK_HOME) setReplayStep(0);
+            else if (wParam == VK_END) setReplayStep((int)archiveMoves_.size());
+            else if (wParam == VK_ESCAPE) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+            return 0;
+        }
         if (wParam == VK_ESCAPE) {
             clearSelection();
             InvalidateRect(hwnd_, nullptr, FALSE);
